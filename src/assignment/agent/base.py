@@ -31,7 +31,27 @@ MAX_OBSERVATION_CHARS = 10_000
 # TODO(Part 2): Write instructions that make the model produce concise working
 # memory for a software agent. The prompt should preserve concrete progress,
 # failures, test results, constraints, and next steps without copying raw output.
-COMPACTION_SYSTEM_PROMPT = ""
+COMPACTION_SYSTEM_PROMPT = """\
+You compress an agent's prior transcript into concise factual working memory.
+
+Write plain text only — no roleplay, no preamble, no markdown headings unless \
+they help scannability. Do not paste large raw command output or file contents; \
+capture outcomes in short form.
+
+Your summary must preserve, when present in the transcript:
+- the objective and any explicit constraints
+- files touched or inspected and meaningful edits
+- commands run and their concrete results (exit codes, key lines)
+- tests run and pass/fail outcomes
+- approaches that failed and why
+- current blockers
+- the recommended next action
+
+Omit redundant reasoning and duplicate observations. Keep the summary as short \
+as possible while remaining actionable for continuing the task.\
+"""
+
+WORKING_MEMORY_TAG = "working_memory"
 
 
 class StepLimitError(Exception):
@@ -63,6 +83,63 @@ def rough_message_tokens(messages: list[dict[str, Any]]) -> int:
 
     serialized = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
     return max(1, math.ceil(len(serialized) / 4))
+
+
+def _message_step_boundaries(messages: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    """Return [start, end) slice indices for each assistant turn."""
+
+    boundaries: list[tuple[int, int]] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        if message.get("role") != "assistant":
+            index += 1
+            continue
+
+        start = index
+        index += 1
+        tool_call_ids = {
+            call.get("id")
+            for call in message.get("tool_calls") or []
+            if isinstance(call, dict) and call.get("id")
+        }
+        while index < len(messages) and messages[index].get("role") == "tool":
+            tool_message = messages[index]
+            if tool_call_ids and tool_message.get("tool_call_id") not in tool_call_ids:
+                break
+            index += 1
+        boundaries.append((start, index))
+
+    return boundaries
+
+
+def _partition_messages_for_compaction(
+    messages: list[dict[str, Any]], keep_recent_steps: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split transcript into summarizable prefix and recent assistant steps."""
+
+    boundaries = _message_step_boundaries(messages)
+    if len(boundaries) <= keep_recent_steps:
+        return messages[:], []
+
+    split_at = boundaries[-keep_recent_steps][0]
+    return messages[:split_at], messages[split_at:]
+
+
+def _extract_compaction_summary(compaction_response: Any) -> str:
+    """Pull plain-text working memory from a compaction completion."""
+
+    choices = getattr(compaction_response, "choices", None) or []
+    if not choices:
+        return ""
+    message = choices[0].message
+    content = getattr(message, "content", None)
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+
+    dumped = message.model_dump(mode="json") if hasattr(message, "model_dump") else {}
+    fallback = dumped.get("content")
+    return fallback.strip() if isinstance(fallback, str) else ""
 
 
 def _parse_skill_frontmatter(content: str, skill_file: Path) -> dict[str, Any]:
@@ -304,18 +381,26 @@ class Agent:
         """Replace parts of prompt with model-generated working memory. Changes the
         content that `build_prompt` emits."""
 
-        # TODO(2.1): Prompt the model to compact the context. The system
-        # prompt should ask for concise factual working memory and preserve
-        # the objective, constraints, files, commands, edits, concrete
-        # results, failed approaches, tests, blockers, and next action.
-        # Summarize only an old prefix; retain the original system/task
-        # messages verbatim and at least the latest complete assistant action
-        # with all linked tool observations. The resulting summary should change
-        # what `build_prompt` emits, and reduce the length of the prompt.
-
-        raise NotImplementedError
-
-        compaction_prompt = []
+        prefix_messages, recent_messages = _partition_messages_for_compaction(
+            self.messages, self.compaction_keep_recent_steps
+        )
+        if not prefix_messages:
+            compaction_prompt: list[dict[str, Any]] = []
+        else:
+            prefix_transcript = json.dumps(
+                prefix_messages, ensure_ascii=False, indent=2, default=str
+            )
+            compaction_prompt = [
+                {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"<task>\n{self.task_prompt}\n</task>\n\n"
+                        f"<transcript_to_summarize>\n{prefix_transcript}\n"
+                        "</transcript_to_summarize>"
+                    ),
+                },
+            ]
 
         ### Do not modify this section ###
         compaction_response = self.client.chat.completions.create(
@@ -328,6 +413,13 @@ class Agent:
 
         # Use `compaction_response` to update what `build_prompt` emits, but
         # DO NOT modify the object itself. Let the method return it unchanged.
+        summary = _extract_compaction_summary(compaction_response)
+        if summary and prefix_messages:
+            working_memory = {
+                "role": "user",
+                "content": f"<{WORKING_MEMORY_TAG}>\n{summary}\n</{WORKING_MEMORY_TAG}>",
+            }
+            self.messages = [working_memory, *recent_messages]
 
         ### Do not modify this section ###
         return compaction_prompt, compaction_response.model_dump(mode="json")
@@ -377,6 +469,7 @@ class Agent:
                         f"Step limit of {self.step_limit} model calls reached."
                     )
 
+                self.maybe_compact_context()
                 message = self.query_language_model()
                 self.messages.append(message)
 
